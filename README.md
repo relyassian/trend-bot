@@ -1,8 +1,9 @@
 # Trend Bot — setup guide
 
 **What it does:** every weekday morning it checks whether the S&P 500 is above its 200-day average.
-- Above → whole account in **SSO** (2x S&P 500).
-- Below → whole account in **BIL** (T-bills).
+- Clearly above → whole account in **SSO** (2x S&P 500).
+- Clearly below → whole account in **BIL** (T-bills).
+- "Clearly" = more than **1%** past the average (a buffer band, setting `BAND_PCT`, default 1; set 0 for the plain rule). Inside the band the bot keeps what it already holds, which avoids back-and-forth trades on small wiggles.
 - Every run, any new cash (deposits, dividends) gets invested into whatever it's holding.
 - Messages you on Telegram for every trade, a daily note, and a Friday weekly summary.
 

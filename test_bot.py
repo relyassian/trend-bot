@@ -4,7 +4,7 @@ from datetime import datetime
 import pytest
 from datetime import date
 
-from bot import Config, rebalance, trend_signal, compose, money_lines, bar_day, ET
+from bot import Config, rebalance, trend_signal, decide_uptrend, compose, money_lines, bar_day, ET
 
 UP = [100.0] * 199 + [110.0]      # last close above 200-day avg
 DOWN = [100.0] * 199 + [90.0]     # last close below
@@ -66,6 +66,66 @@ def test_signal_math():
     assert trend_signal(DOWN, 200)[0] is False
     with pytest.raises(ValueError):
         trend_signal([1.0] * 50, 200)
+
+
+# ---- buffer band (hysteresis). SMA of base = 100.0 + 0.05*(last-100)... use helper below.
+def _closes(last):
+    return [100.0] * 199 + [last]       # sma ~ 100 + (last-100)/200
+
+
+def test_band_math_direct():
+    assert decide_uptrend(102, 100, 1.0, False, True) is True       # clearly above
+    assert decide_uptrend(98, 100, 1.0, True, False) is False       # clearly below
+    assert decide_uptrend(100.5, 100, 1.0, False, True) is False    # inside, holding BIL -> stay
+    assert decide_uptrend(99.5, 100, 1.0, True, False) is True      # inside, holding SSO -> stay
+    assert decide_uptrend(100.5, 100, 1.0, False, False) is True    # nothing held -> plain rule
+    assert decide_uptrend(99.5, 100, 1.0, False, False) is False
+    assert decide_uptrend(101.0, 100, 1.0, False, True) is False    # exactly on the edge: not past it
+    assert decide_uptrend(99.0, 100, 1.0, True, False) is True
+
+
+def test_band_holding_sso_inside_band_stays():
+    b = FakeBroker(_closes(99.5), positions={"SSO": 500.0})          # just below avg, within 1%
+    r = rebalance(b, CFG, WED)
+    assert b.orders == [] and r.uptrend is True
+
+
+def test_band_holding_bil_inside_band_stays():
+    b = FakeBroker(_closes(100.6), positions={"BIL": 500.0})         # just above avg, within 1%
+    r = rebalance(b, CFG, WED)
+    assert b.orders == [] and r.uptrend is False
+
+
+def test_band_crossing_below_sells():
+    b = FakeBroker(_closes(97.0), positions={"SSO": 500.0})
+    rebalance(b, CFG, WED)
+    assert b.orders[0] == ("sell", "SSO")
+
+
+def test_band_crossing_above_buys():
+    b = FakeBroker(_closes(103.0), positions={"BIL": 500.0})
+    rebalance(b, CFG, WED)
+    assert b.orders[0] == ("sell", "BIL") and b.orders[1][:2] == ("buy", "SSO")
+
+
+def test_band_zero_gives_old_behavior():
+    cfg = Config(alpaca_key="k", alpaca_secret="s", band_pct=0.0)
+    b = FakeBroker(_closes(100.6), positions={"BIL": 500.0})
+    rebalance(b, cfg, WED)
+    assert b.orders[0] == ("sell", "BIL")
+
+
+def test_band_deposit_swept_into_holding_inside_band():
+    b = FakeBroker(_closes(100.6), cash=20.0, positions={"BIL": 500.0})
+    rebalance(b, CFG, WED)
+    assert b.orders == [("buy", "BIL", 19.95)]
+
+
+def test_band_messages_show_trigger_levels():
+    b = FakeBroker(_closes(100.6), positions={"BIL": 500.0})
+    assert "rises about" in compose(rebalance(b, CFG, WED), CFG)
+    b2 = FakeBroker(_closes(99.5), positions={"SSO": 500.0})
+    assert "falls about" in compose(rebalance(b2, CFG, WED), CFG)
 
 
 def test_first_run_uptrend_invests_all_cash_in_sso():

@@ -41,6 +41,7 @@ class Config:
     risk_symbol: str = "SSO"
     safe_symbol: str = "BIL"
     sma_days: int = 200
+    band_pct: float = 1.0   # buffer band: sell/buy only when SPY is this % past its average
     dry_run: bool = False
 
     @classmethod
@@ -60,6 +61,7 @@ class Config:
             risk_symbol=os.environ.get("RISK_SYMBOL", "SSO"),
             safe_symbol=os.environ.get("SAFE_SYMBOL", "BIL"),
             sma_days=int(os.environ.get("SMA_DAYS", "200")),
+            band_pct=float(os.environ.get("BAND_PCT", "1.0")),
             dry_run=os.environ.get("DRY_RUN", "false").lower() == "true",
         )
 
@@ -73,6 +75,24 @@ def trend_signal(closes: list[float], sma_days: int) -> tuple[bool, float, float
     sma = sum(window) / sma_days
     last = closes[-1]
     return last > sma, last, sma
+
+
+def decide_uptrend(last: float, sma: float, band_pct: float,
+                   holding_risk: bool, holding_safe: bool) -> bool:
+    """Trend rule with a buffer band (hysteresis).
+    Clearly above the band -> up. Clearly below -> down. Inside the band -> keep what we hold,
+    so small wiggles around the average don't cause back-and-forth trades.
+    With nothing held (first run), fall back to the plain rule: above the average = up."""
+    b = band_pct / 100.0
+    if last > sma * (1 + b):
+        return True
+    if last < sma * (1 - b):
+        return False
+    if holding_risk:
+        return True
+    if holding_safe:
+        return False
+    return last > sma
 
 
 # ---------------------------------------------------------------- broker
@@ -217,7 +237,10 @@ def fund_name(symbol: str) -> str:
 def rebalance(broker, cfg: Config, now: datetime | None = None) -> RunResult:
     now = now or datetime.now(ET)
     closes = broker.daily_closes(cfg.signal_symbol)
-    up, last, sma = trend_signal(closes, cfg.sma_days)
+    _, last, sma = trend_signal(closes, cfg.sma_days)
+    held = broker.positions()
+    up = decide_uptrend(last, sma, cfg.band_pct,
+                        held.get(cfg.risk_symbol, 0) > 0, held.get(cfg.safe_symbol, 0) > 0)
     target = cfg.risk_symbol if up else cfg.safe_symbol
     other = cfg.safe_symbol if up else cfg.risk_symbol
     res = RunResult(uptrend=up, target=target)
@@ -228,7 +251,6 @@ def rebalance(broker, cfg: Config, now: datetime | None = None) -> RunResult:
         return res
 
     # 1) Switch: sell everything not in the target.
-    held = broker.positions()
     switched = False
     for sym, value in held.items():
         if sym != target and value > 0:
@@ -284,10 +306,12 @@ def rebalance(broker, cfg: Config, now: datetime | None = None) -> RunResult:
     equity = broker.equity()
     if up:
         trend = "Market: UP ✅ You're invested."
-        gap = f"Cushion: {cushion:.1f}% (bot sells if this hits 0%)"
+        drop = max(0.0, (1 - sma * (1 - cfg.band_pct / 100) / last) * 100)
+        gap = f"Cushion: {cushion:.1f}% (bot sells if the S&P falls about {drop:.1f}% from here)"
     else:
         trend = "Market: DOWN 🛑 Your money is parked in safe T-bills."
-        gap = f"Bot buys back in if the S&P rises about {-cushion:.1f}%"
+        rise = max(0.0, (sma * (1 + cfg.band_pct / 100) / last - 1) * 100)
+        gap = f"Bot buys back in if the S&P rises about {rise:.1f}%"
     lines = [f"📊 {now:%a, %b %-d}", trend, f"Account: ${equity:,.2f}"]
     try:
         deposits = broker.deposit_history()
